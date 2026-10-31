@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Session Deleter",
+    "description": "Delete a chat permanently from the sidebar menu: its session log is removed from disk and its pin, archive, and workspace entries are dropped. Also available as /delete-session and the session_delete tool."
+  }
+}

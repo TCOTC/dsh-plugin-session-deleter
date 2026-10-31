@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "会话删除",
+    "description": "在侧边栏会话菜单里永久删除一个会话：磁盘上的会话日志连同它的置顶、归档与工作区记录一起清除。同时提供 /delete-session 命令与 session_delete 工具。"
+  }
+}

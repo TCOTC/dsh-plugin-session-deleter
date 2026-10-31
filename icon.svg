@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Session deleter">
+  <defs>
+    <linearGradient id="sd-lid" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#f2705c"/>
+      <stop offset="1" stop-color="#c4342b"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="#2b2f3a"/>
+  <rect x="14" y="12" width="36" height="6" rx="3" fill="url(#sd-lid)"/>
+  <path d="M26 10.5a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2V12h-12z" fill="url(#sd-lid)"/>
+  <path d="M18 21h28l-2.6 27.4A4 4 0 0 1 39.4 52H24.6a4 4 0 0 1-4-3.6z" fill="#e9ecf2"/>
+  <path d="M18 21h28l-.5 5.4H18.5z" fill="#cfd4e0"/>
+  <path d="M28.4 31v13.2M35.6 31v13.2" stroke="#8b93a7" stroke-width="2.6" stroke-linecap="round"/>
+</svg>

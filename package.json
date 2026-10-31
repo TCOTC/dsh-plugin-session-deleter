@@ -1,0 +1,38 @@
+{
+  "name": "dsh-plugin-session-deleter",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Permanently delete a stored Session: a sidebar row action, a /delete-session command, and a session_delete agent tool, all backed by one Host operation that removes the JSONL log and the Workspace registry entries.",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg"
+  ],
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "plugin",
+    "session",
+    "delete"
+  ],
+  "license": "MIT",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true
+    }
+  }
+}

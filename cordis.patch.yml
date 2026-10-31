@@ -1,0 +1,8 @@
+# Loader rows for dsh-plugin-session-deleter.
+# One row: the Host half (login/delete operation, /delete-session command,
+# session_delete tool). The browser half ships through package.json
+# `exports["./client"]` and is discovered from `dsh.client`.
+- insert:
+    - id: session-deleter
+      name: dsh-plugin-session-deleter
+      config: {}
