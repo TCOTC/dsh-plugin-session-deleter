@@ -42,10 +42,18 @@ export const inject = ['tools', 'commands']
 
 /** A Session id, restricted to one path segment. */
 const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{2,200}$/
-/** Attempts before a queued purge waits for the next start instead. */
-const MAX_ATTEMPTS = 40
 /** No single retry beyond this delay. */
 const MAX_DELAY_MS = 30_000
+
+/**
+ * One more attempt, bounded so a long-stuck entry cannot grow the counter
+ * forever. The value only feeds the retry backoff; it never stops the retries.
+ * @param {number | undefined} attempts previous counter.
+ * @returns {number} the next counter.
+ */
+function nextAttempts(attempts) {
+  return Math.min((Number(attempts) || 0) + 1, 999)
+}
 
 /** DSH home, matching the Host's own convention. */
 function dshHome() {
@@ -204,7 +212,7 @@ export function apply(ctx) {
                 log('cannot archive before deleting', sessionId, error)
               }
             }
-            remaining.push({ ...entry, attempts: attempts + 1 })
+            remaining.push({ ...entry, attempts: nextAttempts(attempts) })
             continue
           }
           try {
@@ -213,16 +221,17 @@ export function apply(ctx) {
             log('purged', sessionId, dirs.length)
           } catch (error) {
             log('purge still blocked', sessionId, error)
-            remaining.push({ ...entry, attempts: attempts + 1 })
+            remaining.push({ ...entry, attempts: nextAttempts(attempts) })
           }
         }
         await writeQueue(remaining)
         if (remaining.length > 0) {
+          // Never park a promised deletion: an attached Session can stay open
+          // for hours, and its handle is the only thing blocking the purge.
+          // Retry at the capped interval for as long as this process lives; the
+          // next start picks the queue up again.
           const highest = Math.max(...remaining.map(entry => Number(entry.attempts) || 1))
-          if (highest <= MAX_ATTEMPTS) {
-            const delay = Math.min(MAX_DELAY_MS, 1000 * 2 ** Math.min(highest, 5))
-            scheduleDrain(delay)
-          }
+          scheduleDrain(Math.min(MAX_DELAY_MS, 1000 * 2 ** Math.min(highest, 5)))
         }
       } catch (error) {
         log('deletion sweep failed', error)
