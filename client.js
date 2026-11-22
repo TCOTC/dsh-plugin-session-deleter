@@ -281,8 +281,11 @@ window.__ModuleLoader__.load({
 .dsh-sd-menu-label {
   flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
+/* The shell overlay stacks its entries by z-index; the context-menu portal
+   that owns the row (0.2.2) sits at 1100, so the dialog has to clear it even
+   when the menu is still painted. */
 .dsh-sd-backdrop {
-  position: fixed; inset: 0; z-index: 80; display: flex;
+  position: fixed; inset: 0; z-index: 1200; display: flex;
   align-items: center; justify-content: center; padding: 24px;
   pointer-events: auto;
   background: color-mix(in srgb, var(--dsw-alias-label-primary) 24%, transparent);
