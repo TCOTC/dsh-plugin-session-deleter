@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "会话删除",
-    "description": "在侧边栏会话菜单里永久删除一个会话：磁盘上的会话日志连同它的置顶、归档与工作区记录一起清除。同时提供 /delete-session 命令与 session_delete 工具。"
+    "description": "在侧边栏会话菜单里永久删除一个会话：清除会话日志目录及其置顶、归档与工作区记录。仍被 Agent 占用的会话会先归档，删除可能在下次启动 DSH 后完成。单独保存的附件和派生缓存不会删除。同时提供 /delete-session <id> 命令与 session_delete 工具。"
   }
 }

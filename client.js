@@ -16,7 +16,9 @@ window.__ModuleLoader__.load({
   id: 'dsh-plugin-session-deleter',
   factory(require) {
     const React = require('react')
+    const ReactDOM = require('react-dom')
     const h = React.createElement
+    const useLayoutEffect = typeof React.useLayoutEffect === 'function' ? React.useLayoutEffect : React.useEffect
 
     /** Client Context handed to `apply`, read lazily by the components. */
     let runtime = null
@@ -25,26 +27,26 @@ window.__ModuleLoader__.load({
     const TEXT = {
       zh: {
         menu: '删除会话',
-        title: '删除会话',
-        body: title => `「${title}」的完整记录会从磁盘永久删除，无法恢复。`,
-        hint: '正在使用中的会话会先停止并归档，随后清理它的磁盘记录。',
+        title: '删除此会话？',
+        body: title => `「${title}」的会话日志及工作区记录会被永久删除，无法恢复。单独保存的附件和派生缓存不会删除。`,
+        hint: '正在使用中的会话会先停止并归档；若 Agent 未释放，删除将在下次启动 DSH 后完成。',
         cancel: '取消',
         confirm: '删除',
         busy: '正在删除…',
-        done: '已删除',
-        failed: '删除失败：',
+        done: '已完成',
+        close: '关闭',
         fallbackTitle: '（未命名会话）',
       },
       en: {
         menu: 'Delete chat',
-        title: 'Delete chat',
-        body: title => `Every record of “${title}” will be removed from disk. This cannot be undone.`,
-        hint: 'A chat in use is stopped and archived first; its files are removed right after.',
+        title: 'Delete this chat?',
+        body: title => `The session log and workspace entries for “${title}” will be permanently deleted. This cannot be undone. Separately stored attachments and derived caches are not removed.`,
+        hint: 'A chat in use is stopped and archived first. If its Agent stays attached, deletion finishes after the next DSH start.',
         cancel: 'Cancel',
         confirm: 'Delete',
         busy: 'Deleting…',
-        done: 'Deleted',
-        failed: 'Delete failed: ',
+        done: 'Done',
+        close: 'Close',
         fallbackTitle: '(untitled chat)',
       },
     }
@@ -56,7 +58,7 @@ window.__ModuleLoader__.load({
         const snapshot = locale && typeof locale.getLocale === 'function' ? locale.getLocale() : undefined
         if (typeof snapshot === 'string') return snapshot
         if (snapshot && typeof snapshot === 'object') {
-          return String(snapshot.id || snapshot.locale || snapshot.language || snapshot.tag || '')
+          return String(snapshot.active || snapshot.id || snapshot.locale || snapshot.language || snapshot.tag || '')
         }
       } catch {
         // A locale that cannot be read only costs the dictionary choice.
@@ -64,9 +66,9 @@ window.__ModuleLoader__.load({
       return ''
     }
 
-    /** Copy for the current locale. */
+    /** Copy for the current locale; unsupported languages use DSH's English fallback. */
     function texts() {
-      return /^en/i.test(localeId()) ? TEXT.en : TEXT.zh
+      return /^zh/i.test(localeId()) ? TEXT.zh : TEXT.en
     }
 
     // -------------------------------------------------------------------------
@@ -104,7 +106,7 @@ window.__ModuleLoader__.load({
 
     /** Open the dialog for one Session row. */
     function openDialog(request) {
-      setDialog({ ...request, busy: false, done: false, error: '' })
+      setDialog({ ...request, busy: false, done: false, error: '', result: '' })
     }
 
     /**
@@ -122,6 +124,30 @@ window.__ModuleLoader__.load({
       }
     }
 
+    /**
+     * The Session shown by the main view, or empty when the page exposes no
+     * selector. Running a sidebar deletion from this already-live Session
+     * avoids waking a cold target merely to run the delete command on it.
+     */
+    function useViewedSessionId(props) {
+      try {
+        const useSessions = props && props.useSessions
+        if (typeof useSessions !== 'function') return ''
+        const list = useSessions(state => state)
+        const rows = list && list.byId ? Object.values(list.byId) : []
+        let row = rows.find(entry => entry && entry.retainedBy && (entry.retainedBy.mainView ?? 0) > 0)
+        const seen = new Set()
+        while (row && (row.origin === 'subagent' || row.origin === 'side')
+          && row.parentId !== undefined && !seen.has(row.id)) {
+          seen.add(row.id)
+          row = list.byId[row.parentId]
+        }
+        return row && typeof row.id === 'string' ? row.id : ''
+      } catch {
+        return ''
+      }
+    }
+
     /** Dismiss the "..." popover that owns this row. */
     function dismissMenu(menuState) {
       if (!menuState) return
@@ -135,8 +161,9 @@ window.__ModuleLoader__.load({
       }
     }
 
-    /** Close the dialog and forget the request. */
+    /** Close the dialog when no deletion is in flight, then forget the request. */
     function closeDialog() {
+      if (dialog && dialog.busy) return
       setDialog(null)
     }
 
@@ -214,11 +241,14 @@ window.__ModuleLoader__.load({
      * retained-binding form is only a fallback for a page that does not expose
      * the root remote.
      */
-    async function runDelete(sessionId) {
+    async function runDelete(sessionId, commandSessionId) {
       const line = `/delete-session ${sessionId}`
       const root = optionalRemote(runtime)
       if (root && root.commands && typeof root.commands.execute === 'function') {
-        return interpretCommand(await root.commands.execute(sessionId, line, []))
+        const executor = typeof commandSessionId === 'string' && commandSessionId
+          ? commandSessionId
+          : sessionId
+        return interpretCommand(await root.commands.execute(executor, line, []))
       }
       const sessions = runtime && typeof runtime.get === 'function' ? runtime.get('sessions') : undefined
       if (!sessions || typeof sessions.using !== 'function') {
@@ -242,21 +272,19 @@ window.__ModuleLoader__.load({
       if (!current || current.busy || current.done) return
       setDialog({ ...current, busy: true, error: '' })
       try {
-        await runDelete(current.sessionId)
-        setDialog({ ...current, busy: false, done: true, error: '' })
-        setTimeout(() => {
-          if (dialog && dialog.sessionId === current.sessionId && dialog.done) closeDialog()
-        }, 900)
+        const outcome = await runDelete(current.sessionId, current.commandSessionId)
+        const result = outcome && typeof outcome.text === 'string' ? outcome.text : ''
+        setDialog({ ...current, busy: false, done: true, error: '', result })
       } catch (error) {
-        setDialog({ ...current, busy: false, done: false, error: messageOf(error) })
+        setDialog({ ...current, busy: false, done: false, error: messageOf(error), result: '' })
       }
     }
 
     // -------------------------------------------------------------------------
-    // Styles: theme tokens only, so light/dark and theme switches follow the page.
-    // The menu row copies the host's own menu-item metrics (14px icon cell, 6px
-    // gap, 6px/8px padding, 34px row, 13px/20px label) so it lines up with the
-    // shipped rows in the same popover; only the class prefix is ours.
+    // Styles: theme tokens only. The menu row copies the host's own menu-item
+    // metrics. The confirmation copies the installed Modal and Button atoms
+    // (root, blurred mask, 380px panel, outline footer actions) under our own
+    // prefix: a Client plugin cannot import another Harness Client package.
     // -------------------------------------------------------------------------
     const CSS = `
 .dsh-sd-styles { display: none; }
@@ -281,40 +309,107 @@ window.__ModuleLoader__.load({
 .dsh-sd-menu-label {
   flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
-/* The shell overlay stacks its entries by z-index; the context-menu portal
-   that owns the row (0.2.2) sits at 1100, so the dialog has to clear it even
-   when the menu is still painted. */
-.dsh-sd-backdrop {
-  position: fixed; inset: 0; z-index: 1200; display: flex;
-  align-items: center; justify-content: center; padding: 24px;
-  pointer-events: auto;
-  background: color-mix(in srgb, var(--dsw-alias-label-primary) 24%, transparent);
+
+/* Modal geometry and motion follow dsh-client-ui-primitives Modal.module.css. */
+.dsh-sd-modal-root {
+  pointer-events: auto; position: fixed; inset: 0; z-index: 1000;
+  display: flex; align-items: center; justify-content: center;
+  padding: max(24px, var(--dsh-frame-overlay-top, 24px)) 24px;
 }
-.dsh-sd-panel {
-  width: min(440px, calc(100vw - 48px));
-  background: var(--dsw-alias-bg-overlay); color: var(--dsw-alias-label-primary);
-  border: 1px solid var(--dsw-alias-border-l1); border-radius: 12px;
-  padding: 20px; box-shadow: 0 18px 48px color-mix(in srgb, var(--dsw-alias-label-primary) 28%, transparent);
+.dsh-sd-modal-mask {
+  position: absolute; inset: var(--dsh-frame-chrome-top, 0px) 0 0;
+  backdrop-filter: var(--dsw-mask-blur);
 }
-.dsh-sd-title { margin: 0 0 10px; font-size: 15px; line-height: 22px; font-weight: 600; }
-.dsh-sd-body { margin: 0 0 8px; font-size: 13px; line-height: 20px; color: var(--dsw-alias-label-primary); word-break: break-word; }
-.dsh-sd-hint { margin: 0; font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-secondary); }
-.dsh-sd-error { margin: 10px 0 0; font-size: 12px; line-height: 18px; color: var(--dsw-alias-state-error-primary); word-break: break-word; }
-.dsh-sd-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; }
+.dsh-sd-modal-mask::after {
+  content: ''; position: absolute; inset: 0;
+  background: var(--dsw-alias-bg-mask-1);
+  animation: dsh-sd-modal-enter var(--ds-transition-duration) var(--ds-ease-in-out);
+}
+.dsh-sd-dialog {
+  box-sizing: border-box; position: relative; z-index: 1;
+  display: flex; flex-direction: column; gap: 20px;
+  width: min(380px, 100%); padding: 0 0 24px; overflow: hidden;
+  border: 0; border-radius: var(--dsw-radius-panel);
+  background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-primary);
+  box-shadow: var(--dsw-elevation-prominent);
+  animation: dsh-sd-modal-enter var(--ds-transition-duration) var(--ds-ease-in-out);
+}
+@keyframes dsh-sd-modal-enter { from { opacity: 0; } to { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) {
+  .dsh-sd-modal-mask::after, .dsh-sd-dialog { animation: none; }
+}
+.dsh-sd-dialog:focus { outline: none; }
+.dsh-sd-content { display: flex; flex-direction: column; width: 100%; }
+.dsh-sd-header {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 8px; padding: 22px 24px 12px;
+}
+.dsh-sd-title {
+  margin: 0; font-size: 16px; line-height: 24px; font-weight: 500;
+  color: var(--dsw-alias-label-primary);
+}
+.dsh-sd-close-btn {
+  flex: none; display: inline-flex; align-items: center; justify-content: center;
+  width: 28px; height: 28px; padding: 0; border: none;
+  border-radius: var(--dsw-radius-sm); background: transparent; cursor: pointer;
+  color: var(--dsw-alias-label-secondary);
+}
+.dsh-sd-close-btn svg { display: block; }
+@media (hover: hover) {
+  .dsh-sd-close-btn:hover { background: var(--dsw-alias-interactive-bg-hover); }
+}
+.dsh-sd-close-btn:focus-visible {
+  outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 1px;
+}
+.dsh-sd-description {
+  margin: 0; padding: 0 24px; font-size: 14px; line-height: 22px;
+  font-weight: 400; color: var(--dsw-alias-label-primary); word-break: break-word;
+}
+.dsh-sd-body {
+  display: flex; flex-direction: column; min-width: 0;
+  margin-top: 8px; padding: 0 24px;
+}
+.dsh-sd-hint {
+  margin: 0; font-size: 12px; line-height: 18px;
+  color: var(--dsw-alias-label-secondary);
+}
+.dsh-sd-status {
+  margin-top: 8px; font-size: 12px; line-height: 18px;
+  color: var(--dsw-alias-label-secondary); word-break: break-word;
+}
+.dsh-sd-error {
+  margin-top: 8px; font-size: 12px; line-height: 18px;
+  color: var(--dsw-alias-state-error-primary); word-break: break-word;
+}
+.dsh-sd-footer {
+  display: flex; align-items: center; justify-content: flex-end;
+  gap: 8px; padding: 0 24px;
+}
+
+/* Button md + outline + the workspace delete-action accent. */
 .dsh-sd-button {
-  padding: 6px 14px; border-radius: 8px; cursor: pointer;
-  border: 1px solid var(--dsw-alias-border-l1);
-  background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary);
-  font: inherit; font-size: 13px; line-height: 18px;
+  box-sizing: border-box; display: inline-flex; align-items: center;
+  justify-content: center; gap: 4px; height: 36px; padding: 0 14px;
+  border: none; border-radius: var(--dsw-radius-md); cursor: pointer;
+  background: transparent; color: var(--dsw-alias-label-primary);
+  font-family: inherit; font-size: 14px; line-height: 22px;
 }
-.dsh-sd-button:hover { border-color: var(--dsw-alias-border-l2); }
-.dsh-sd-button:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 1px; }
-.dsh-sd-button[data-primary="true"] {
-  border-color: var(--dsw-alias-state-error-primary);
+.dsh-sd-button-outline {
+  border: 0.5px solid transparent; background: transparent;
+  box-shadow: inset 0 0 0 var(--dsh-hairline-width, 0.5px) var(--dsh-button-outline-color, var(--dsw-alias-border-l3));
+}
+@media (hover: hover) {
+  .dsh-sd-button-outline:hover:not(:disabled) {
+    background: var(--dsw-alias-interactive-bg-hover);
+  }
+}
+.dsh-sd-button:focus-visible {
+  outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 1px;
+}
+.dsh-sd-button:disabled { cursor: not-allowed; opacity: 0.4; }
+.dsh-sd-danger:not(:disabled) {
   color: var(--dsw-alias-state-error-primary);
-  background: transparent;
 }
-.dsh-sd-button:disabled { cursor: default; opacity: 0.55; }
 `
 
     // -------------------------------------------------------------------------
@@ -347,10 +442,28 @@ window.__ModuleLoader__.load({
       )
     }
 
+    /** The 14px outline close glyph used by Modal's corner button. */
+    function CloseIcon() {
+      return h(
+        'svg',
+        {
+          viewBox: '0 0 16 16',
+          width: 14,
+          height: 14,
+          fill: 'none',
+          'aria-hidden': 'true',
+          strokeWidth: 1,
+          xmlns: 'http://www.w3.org/2000/svg',
+        },
+        h('path', { d: 'M3.2 3.2L12.8 12.8M12.8 3.2L3.2 12.8', stroke: 'currentColor' }),
+      )
+    }
+
     /** One row in the Session "..." menu. */
     function SessionDeleteMenuItem(props) {
       const t = texts()
       const menuState = menuStateOf(props)
+      const commandSessionId = useViewedSessionId(props)
       const sessionId = props && typeof props.sessionId === 'string' ? props.sessionId : ''
       const displayTitle = props && typeof props.displayTitle === 'string' ? props.displayTitle : ''
       const activate = event => {
@@ -360,7 +473,7 @@ window.__ModuleLoader__.load({
         }
         if (!sessionId) return
         dismissMenu(menuState)
-        openDialog({ sessionId, displayTitle })
+        openDialog({ sessionId, displayTitle, commandSessionId: commandSessionId || sessionId })
       }
       return h(
         React.Fragment,
@@ -380,36 +493,66 @@ window.__ModuleLoader__.load({
       )
     }
 
-    /** Frame-wide confirmation dialog. */
+    /** Frame-wide confirmation using the same geometry and keyboard contract as the shipped Modal. */
     function SessionDeleteDialog() {
       const state = useDialog()
-      const confirmRef = React.useRef(null)
+      const panelRef = React.useRef(null)
+      const cancelRef = React.useRef(null)
+      const restoreRef = React.useRef(null)
       const open = Boolean(state)
 
-      React.useEffect(() => {
+      useLayoutEffect(() => {
         if (!open) return undefined
+        const panel = panelRef.current
+        const doc = panel && panel.ownerDocument ? panel.ownerDocument : document
+        restoreRef.current = doc.activeElement
+        const focusableSelector = 'button:not(:disabled), input:not(:disabled), textarea:not(:disabled), select:not(:disabled), a[href], [tabindex="0"]'
+        const initial = (panel && typeof panel.querySelector === 'function'
+          ? panel.querySelector('[data-modal-autofocus]')
+          : null)
+          || cancelRef.current
+          || (panel && typeof panel.querySelector === 'function' ? panel.querySelector(focusableSelector) : null)
+          || panel
+        try {
+          if (initial && typeof initial.focus === 'function') initial.focus()
+        } catch {
+          // Focus is a convenience; a DOM that rejects it still renders.
+        }
         const onKeyDown = event => {
-          if (event.key === 'Escape') {
+          if (event.defaultPrevented || event.isComposing
+            || event.ctrlKey || event.altKey || event.metaKey) return
+          if (event.key === 'Escape' && !event.shiftKey) {
             event.preventDefault()
-            closeDialog()
+            if (!event.repeat) closeDialog()
             return
           }
-          if (event.key === 'Enter') {
+          if (event.key !== 'Tab') return
+          const currentPanel = panelRef.current || panel
+          if (!currentPanel || typeof currentPanel.querySelectorAll !== 'function') return
+          const items = Array.from(currentPanel.querySelectorAll(focusableSelector))
+          const first = items[0] || currentPanel
+          const last = items[items.length - 1] || currentPanel
+          const active = doc.activeElement
+          const atEdge = event.shiftKey ? active === first : active === last
+          if (active === currentPanel || !currentPanel.contains(active) || atEdge) {
             event.preventDefault()
-            void confirmDelete()
+            try {
+              ;(event.shiftKey ? last : first).focus()
+            } catch {
+              // Focus is a convenience; the keyboard event is still contained.
+            }
           }
         }
-        document.addEventListener('keydown', onKeyDown)
-        const focusTimer = setTimeout(() => {
-          try {
-            if (confirmRef.current && typeof confirmRef.current.focus === 'function') confirmRef.current.focus()
-          } catch {
-            // Focus is a convenience; a DOM that rejects it still renders.
-          }
-        }, 0)
+        doc.addEventListener('keydown', onKeyDown)
         return () => {
-          document.removeEventListener('keydown', onKeyDown)
-          clearTimeout(focusTimer)
+          doc.removeEventListener('keydown', onKeyDown)
+          const restore = restoreRef.current
+          restoreRef.current = null
+          try {
+            if (restore && typeof restore.focus === 'function') restore.focus()
+          } catch {
+            // The trigger may have unmounted while the dialog was open.
+          }
         }
       }, [open])
 
@@ -417,58 +560,91 @@ window.__ModuleLoader__.load({
       const t = texts()
       const title = state.displayTitle || state.sessionId || t.fallbackTitle
 
-      return h(
+      const overlay = h(
         React.Fragment,
         null,
         h('style', { className: 'dsh-sd-styles' }, CSS),
         h(
           'div',
           {
-            className: 'dsh-sd-backdrop',
-            onClick: () => closeDialog(),
+            className: 'dsh-sd-modal-root',
+            role: 'presentation',
           },
+          h('div', {
+            className: 'dsh-sd-modal-mask',
+            'aria-hidden': 'true',
+            onClick: () => closeDialog(),
+          }),
           h(
             'div',
             {
-              className: 'dsh-sd-panel',
+              className: 'dsh-sd-dialog',
               role: 'dialog',
               'aria-modal': 'true',
               'aria-label': t.title,
-              onClick: event => event.stopPropagation(),
+              tabIndex: -1,
+              ref: panelRef,
             },
-            h('h2', { className: 'dsh-sd-title' }, t.title),
-            h('p', { className: 'dsh-sd-body' }, t.body(title)),
-            h('p', { className: 'dsh-sd-hint' }, t.hint),
-            state.error ? h('p', { className: 'dsh-sd-error' }, `${t.failed}${state.error}`) : null,
             h(
               'div',
-              { className: 'dsh-sd-actions' },
+              { className: 'dsh-sd-content' },
+              h(
+                'div',
+                { className: 'dsh-sd-header' },
+                h('h2', { className: 'dsh-sd-title' }, t.title),
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'dsh-sd-close-btn',
+                    'aria-label': t.close,
+                    onClick: () => closeDialog(),
+                  },
+                  h(CloseIcon),
+                ),
+              ),
+              h('p', { className: 'dsh-sd-description' }, t.body(title)),
+              h(
+                'div',
+                { className: 'dsh-sd-body' },
+                h('p', { className: 'dsh-sd-hint' }, t.hint),
+                state.busy ? h('div', { className: 'dsh-sd-status', role: 'status' }, t.busy) : null,
+                state.result ? h('div', { className: 'dsh-sd-status', role: 'status' }, state.result) : null,
+                state.error ? h('div', { className: 'dsh-sd-error', role: 'alert' }, state.error) : null,
+              ),
+            ),
+            h(
+              'div',
+              { className: 'dsh-sd-footer' },
               h(
                 'button',
                 {
                   type: 'button',
-                  className: 'dsh-sd-button',
+                  className: 'dsh-sd-button dsh-sd-button-outline',
                   disabled: state.busy,
                   onClick: () => closeDialog(),
+                  'data-modal-autofocus': '',
+                  ref: cancelRef,
                 },
-                t.cancel,
+                state.done ? t.close : t.cancel,
               ),
               h(
                 'button',
                 {
                   type: 'button',
-                  className: 'dsh-sd-button',
-                  'data-primary': 'true',
+                  className: 'dsh-sd-button dsh-sd-button-outline dsh-sd-danger',
                   disabled: state.busy || state.done,
-                  ref: confirmRef,
                   onClick: () => void confirmDelete(),
                 },
-                state.done ? t.done : state.busy ? t.busy : t.confirm,
+                state.done ? t.done : t.confirm,
               ),
             ),
           ),
         ),
       )
+      return typeof ReactDOM.createPortal === 'function'
+        ? ReactDOM.createPortal(overlay, document.body)
+        : overlay
     }
 
     /**

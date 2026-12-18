@@ -4,38 +4,46 @@
  * One operation, three callers:
  *
  *   - the sidebar "..." row of a Session (browser half → `/delete-session`)
- *   - the human command `/delete-session [session-id]`
+ *   - the human command `/delete-session <session-id>`
  *   - the agent tool `session_delete`
  *
  * All three run {@link deleter.delete} so the UI and the model can never drift.
+ * The operation removes the Session's log directory and its Workspace
+ * bookkeeping. Attachments and derived caches live in separate stores and are
+ * deliberately left alone: attachment objects may be shared, and the app has
+ * no public cache-deletion API for this plugin to call.
  *
  * Why the operation has two stages
  * --------------------------------
  * The Session log is append-only and the persistence seam has no deletion API
  * (`dsh-session-persistence-jsonl`: "Nothing deletes session files — logs
  * accumulate under `root` until removed externally; the seam has no deletion
- * API"). A live Session holds an open write handle, so its files cannot be
- * removed while its Agent is attached. The operation therefore:
+ * API"). A live Agent can append through its Session at any time, so its files
+ * are not unlinked while that Agent remains attached. The operation therefore:
  *
  *   1. resolves the Session's own directories under the persistence root,
  *   2. purges them immediately when nothing holds the Session,
  *   3. otherwise archives the Session (which stops its work and hides the row)
  *      and queues the id, then purges it on a bounded retry loop once the Agent
- *      is gone.
+ *      is gone. DSH currently keeps attached Agents owned for the Host process
+ *      lifetime, so this usually completes on the next DSH start.
  *
  * The durable queue file lives beside the session store, so a deletion that
  * could not finish before shutdown is completed on the next start.
  *
- * On-disk layout the purge relies on (`dsh-session-persistence-jsonl`):
+ * The persistence snapshot's `location.path` is the authoritative source when
+ * it is available. The on-disk fallback below is only for a backend snapshot
+ * without a location (for example a still-unmaterialized Session):
  *
  *   <root>/--<normalized-cwd>--/<encoded-session-id>/session[.vN].jsonl[.zstd]
  *
- * Only directories whose own name is the session id (or ends with it) are
- * removed, and ids are validated before any path is built.
+ * Only directories whose own name is exactly the validated session id are
+ * removed. Valid ids contain only unreserved path characters, so the current
+ * persistence encoder leaves them unchanged.
  */
 import { readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 
 /** Hard dependencies: without them this plugin offers nothing. */
 export const inject = ['tools', 'commands']
@@ -53,6 +61,15 @@ const MAX_DELAY_MS = 30_000
  */
 function nextAttempts(attempts) {
   return Math.min((Number(attempts) || 0) + 1, 999)
+}
+
+/** Flatten nested aggregate failures into one actionable status reason. */
+function errorMessage(error) {
+  if (error instanceof AggregateError) {
+    const causes = error.errors.map(errorMessage).filter(Boolean)
+    return causes.length > 0 ? `${error.message}: ${causes.join('; ')}` : error.message
+  }
+  return error instanceof Error ? error.message : String(error)
 }
 
 /** DSH home, matching the Host's own convention. */
@@ -77,6 +94,7 @@ function queuePath() {
 export function apply(ctx) {
   const timers = new Set()
   let draining = null
+  let drainRequested = false
   let disposed = false
 
   /** Plugin log line; the Host owns the sink. */
@@ -94,13 +112,26 @@ export function apply(ctx) {
     }
   }
 
-  /** Replace the durable queue; a failure only costs the restart recovery. */
+  /** Replace the durable queue. Failures propagate so a caller cannot claim a deletion was queued. */
   async function writeQueue(entries) {
-    try {
-      await writeFile(queuePath(), JSON.stringify(entries, null, 0), 'utf8')
-    } catch (error) {
-      log('cannot persist the deletion queue', error)
-    }
+    await writeFile(queuePath(), JSON.stringify(entries, null, 0), 'utf8')
+  }
+
+  /**
+   * Serialize every queue read-modify-write. The sweep can run for seconds;
+   * a deletion enqueued while it is working must never be overwritten by the
+   * sweep's older snapshot.
+   */
+  let queueTail = Promise.resolve()
+  function withQueueLock(operation) {
+    const result = queueTail.then(operation, operation)
+    queueTail = result.then(() => undefined, () => undefined)
+    return result
+  }
+
+  /** Read one consistent snapshot for a caller outside a queue transaction. */
+  function readQueueSnapshot() {
+    return withQueueLock(readQueue)
   }
 
   /** True while an Agent for this Session is attached in this process. */
@@ -110,49 +141,90 @@ export function apply(ctx) {
   }
 
   /**
-   * Resolve the directories this Session owns under the persistence root.
+   * Resolve the directories owned by this exact Session and whether persistence
+   * still knows the Session. A persistence error is returned instead of being
+   * mistaken for a missing Session.
+   *
+   * The snapshot location is the strongest source: it follows a configured
+   * persistence root and any future change to the directory naming scheme.
+   * The fallback scan uses exact names only, never a suffix match.
    * @param {string} sessionId validated Session id.
-   * @returns {Promise<string[]>} absolute session-owned directories.
+   * @returns {Promise<{dirs: string[], stored: boolean, lookupError: unknown}>}
    */
   async function findSessionDirs(sessionId) {
-    const root = sessionsRoot()
-    const found = []
-    let projects
-    try {
-      projects = await readdir(root, { withFileTypes: true })
-    } catch {
-      return found
-    }
-    for (const project of projects) {
-      if (!project.isDirectory()) continue
-      const projectDir = join(root, project.name)
-      let entries
+    const found = new Set()
+    let snapshot
+    let lookupError
+    const persistence = ctx.get('sessionPersistence')
+    if (persistence && typeof persistence.stat === 'function') {
       try {
-        entries = await readdir(projectDir, { withFileTypes: true })
-      } catch {
-        continue
+        snapshot = await persistence.stat(sessionId)
+      } catch (error) {
+        lookupError = error
       }
-      for (const entry of entries) {
-        if (!entry.isDirectory()) continue
-        // Session ids are escaped into one safe path segment; for ordinary ids
-        // the segment is the id itself. `endsWith` also covers a future escape
-        // that only wraps the id in a wrapper.
-        if (entry.name === sessionId || entry.name.endsWith(sessionId)) {
-          found.push(join(projectDir, entry.name))
+    }
+
+    const locationPath = snapshot && snapshot.location && snapshot.location.path
+    if (typeof locationPath === 'string' && isAbsolute(locationPath)) {
+      const dir = dirname(locationPath)
+      // The file itself is owned by the id-named session directory. Never trust
+      // a location that would make us remove a parent or an unrelated directory.
+      if (basename(dir) === sessionId) found.add(resolve(dir))
+    }
+
+    // Keep the filesystem fallback for backends that report no location and
+    // for orphaned session directories. Equality is deliberate: a valid partial
+    // id must never select another Session whose directory merely ends with it.
+    const root = sessionsRoot()
+    try {
+      for (const project of await readdir(root, { withFileTypes: true })) {
+        if (!project.isDirectory()) continue
+        const projectDir = join(root, project.name)
+        let entries
+        try {
+          entries = await readdir(projectDir, { withFileTypes: true })
+        } catch {
+          continue
+        }
+        for (const entry of entries) {
+          if (entry.isDirectory() && entry.name === sessionId) {
+            found.add(resolve(projectDir, entry.name))
+          }
         }
       }
+    } catch {
+      // A missing/unreadable fallback root is fine when the snapshot supplied
+      // the authoritative location; the existence decision is handled above.
     }
-    return found
+
+    return { dirs: [...found], stored: snapshot !== undefined, lookupError, snapshot }
+  }
+
+  /**
+   * A snapshot with no file location but a materialized record shape belongs
+   * to a non-JSONL backend (for example SQLite). This plugin only owns JSONL
+   * directories, so it must refuse rather than report a false deletion.
+   * @param unknown snapshot value from the optional persistence service.
+   * @returns whether the durable record is outside the JSONL directory model.
+   */
+  function isOpaqueStoredSnapshot(snapshot) {
+    return Boolean(snapshot
+      && snapshot.location === undefined
+      && (snapshot.eventCount !== undefined || snapshot.sizeBytes !== undefined))
   }
 
   /**
    * Remove the Session's own directories.
    * @param {string} sessionId validated Session id.
+   * @param {string[]} [knownDirs] dirs already resolved by findSessionDirs.
    * @returns {Promise<string[]>} the directories that were requested for removal.
    */
-  async function purgeFiles(sessionId) {
-    const dirs = await findSessionDirs(sessionId)
+  async function purgeFiles(sessionId, knownDirs) {
+    const dirs = knownDirs ?? (await findSessionDirs(sessionId)).dirs
     for (const dir of dirs) {
+      if (basename(dir) !== sessionId) {
+        throw new Error(`refusing to delete a directory not owned by ${sessionId}: ${dir}`)
+      }
       await rm(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 })
     }
     return dirs
@@ -166,24 +238,33 @@ export function apply(ctx) {
   async function cleanupRegistry(sessionId) {
     const registry = ctx.get('workspaceRegistry')
     if (!registry) return
+    const failures = []
     // Both calls are existence-free and idempotent by contract.
-    await Promise.allSettled([
+    const outcomes = await Promise.allSettled([
       registry.unpinSession(sessionId),
       registry.unarchiveSession(sessionId),
     ])
+    for (const outcome of outcomes) {
+      if (outcome.status === 'rejected') failures.push(outcome.reason)
+    }
     for (const workspace of registry.list()) {
       if (!workspace.sessionIds.includes(sessionId)) continue
       try {
         await workspace.detachSession(sessionId)
       } catch (error) {
-        log('cannot detach the Session from its Workspace', sessionId, error)
+        failures.push(error)
       }
+    }
+    if (failures.length > 0) {
+      throw new AggregateError(failures, `cannot remove all Workspace bookkeeping for ${sessionId}`)
     }
   }
 
   /**
-   * Archive a Session durably, stopping its work: the archive gate is what
-   * releases an attached Agent so the next purge attempt can remove the files.
+   * Archive a Session durably and stop its active turn. Archiving is not an
+   * Agent release: DSH keeps an attached Agent owned by its creating plugin
+   * (usually for the lifetime of the Host process). A queued purge therefore
+   * retries while attached and is completed on the next start.
    * @param {string} sessionId validated Session id.
    */
   async function archiveSession(sessionId) {
@@ -195,48 +276,84 @@ export function apply(ctx) {
 
   /** Run one purge pass over the durable queue. */
   function drain() {
-    if (draining) return draining
+    if (draining) {
+      drainRequested = true
+      return draining
+    }
     draining = (async () => {
+      let failed = false
       try {
-        const queue = await readQueue()
-        if (queue.length === 0) return
-        const remaining = []
-        for (const entry of queue) {
-          const sessionId = entry.sessionId
-          const attempts = Number(entry.attempts) || 0
-          if (isAttached(sessionId)) {
-            if (!entry.archived) {
-              try {
-                entry.archived = await archiveSession(sessionId)
-              } catch (error) {
-                log('cannot archive before deleting', sessionId, error)
+        do {
+          drainRequested = false
+          const queue = await readQueueSnapshot()
+          for (const entry of queue) {
+            if (disposed) return
+            const sessionId = entry.sessionId
+            if (isAttached(sessionId)) {
+              let archived = entry.archived === true
+              if (!archived) {
+                try {
+                  archived = await archiveSession(sessionId)
+                } catch (error) {
+                  archived = false
+                  log('cannot archive before deleting', sessionId, error)
+                }
               }
+              await updateQueueEntry(sessionId, current => ({
+                ...current,
+                archived,
+                attempts: nextAttempts(current.attempts),
+              }))
+              continue
             }
-            remaining.push({ ...entry, attempts: nextAttempts(attempts) })
-            continue
+            try {
+              const found = await findSessionDirs(sessionId)
+              if (found.dirs.length === 0 && found.lookupError) throw found.lookupError
+              if (found.dirs.length === 0 && found.stored) {
+                if (isOpaqueStoredSnapshot(found.snapshot)) {
+                  throw new Error('the session is stored by a non-JSONL backend and cannot be purged as a JSONL directory')
+                }
+                // A JSONL Session created but never materialized has nothing to
+                // unlink yet. Keep the promise durable until its handle closes
+                // or the next process no longer knows the pending Session.
+                await updateQueueEntry(sessionId, current => ({
+                  ...current,
+                  attempts: nextAttempts(current.attempts),
+                }))
+                continue
+              }
+              const dirs = await purgeFiles(sessionId, found.dirs)
+              await cleanupRegistry(sessionId)
+              await removeQueueEntry(sessionId)
+              log('purged', sessionId, dirs.length)
+            } catch (error) {
+              log('purge still blocked', sessionId, error)
+              await updateQueueEntry(sessionId, current => ({
+                ...current,
+                attempts: nextAttempts(current.attempts),
+              }))
+            }
           }
-          try {
-            const dirs = await purgeFiles(sessionId)
-            await cleanupRegistry(sessionId)
-            log('purged', sessionId, dirs.length)
-          } catch (error) {
-            log('purge still blocked', sessionId, error)
-            remaining.push({ ...entry, attempts: nextAttempts(attempts) })
+          const remaining = await readQueueSnapshot()
+          if (remaining.length > 0) {
+            // Never park a promised deletion: an attached Session's Agent can
+            // stay registered for the whole Host lifetime. Retry at the capped
+            // interval while this process lives; the next start picks it up.
+            const highest = Math.max(...remaining.map(item => Number(item.attempts) || 1))
+            scheduleDrain(Math.min(MAX_DELAY_MS, 1000 * 2 ** Math.min(highest, 5)))
           }
-        }
-        await writeQueue(remaining)
-        if (remaining.length > 0) {
-          // Never park a promised deletion: an attached Session can stay open
-          // for hours, and its handle is the only thing blocking the purge.
-          // Retry at the capped interval for as long as this process lives; the
-          // next start picks the queue up again.
-          const highest = Math.max(...remaining.map(entry => Number(entry.attempts) || 1))
-          scheduleDrain(Math.min(MAX_DELAY_MS, 1000 * 2 ** Math.min(highest, 5)))
-        }
+        } while (drainRequested && !disposed)
       } catch (error) {
+        failed = true
         log('deletion sweep failed', error)
       } finally {
         draining = null
+        if (drainRequested && !disposed) {
+          drainRequested = false
+          void drain()
+        } else if (failed && !disposed) {
+          scheduleDrain(1000)
+        }
       }
     })()
     return draining
@@ -255,19 +372,37 @@ export function apply(ctx) {
     timers.add(handle)
   }
 
-  /** Add one id to the durable queue (prepending it, de-duplicated). */
-  async function enqueue(sessionId) {
-    const queue = await readQueue()
-    const rest = queue.filter(entry => entry.sessionId !== sessionId)
-    rest.unshift({ sessionId, attempts: 0, archived: false, requestedAt: Date.now() })
-    await writeQueue(rest)
+  /** Update one queue entry against the latest durable snapshot. */
+  async function updateQueueEntry(sessionId, update) {
+    await withQueueLock(async () => {
+      const queue = await readQueue()
+      let changed = false
+      const next = queue.map(entry => {
+        if (entry.sessionId !== sessionId) return entry
+        changed = true
+        return update(entry)
+      })
+      if (changed) await writeQueue(next)
+    })
   }
 
-  /** Drop one id from the durable queue. */
-  async function dequeue(sessionId) {
-    const queue = await readQueue()
-    const rest = queue.filter(entry => entry.sessionId !== sessionId)
-    if (rest.length !== queue.length) await writeQueue(rest)
+  /** Remove one id from the latest durable queue snapshot. */
+  async function removeQueueEntry(sessionId) {
+    await withQueueLock(async () => {
+      const queue = await readQueue()
+      const rest = queue.filter(entry => entry.sessionId !== sessionId)
+      if (rest.length !== queue.length) await writeQueue(rest)
+    })
+  }
+
+  /** Add one id to the durable queue (prepending it, de-duplicated). */
+  async function enqueue(sessionId) {
+    await withQueueLock(async () => {
+      const queue = await readQueue()
+      const rest = queue.filter(entry => entry.sessionId !== sessionId)
+      rest.unshift({ sessionId, attempts: 0, archived: false, requestedAt: Date.now() })
+      await writeQueue(rest)
+    })
   }
 
   /**
@@ -275,8 +410,8 @@ export function apply(ctx) {
    * @param {string} rawSessionId Session id from any caller.
    * @param {{ dryRun?: boolean }} [options] `dryRun` reports without touching disk.
    * @returns {Promise<{status: string, sessionId: string, dirs?: string[], reason?: string}>}
-   *   `deleted`, `queued` (archived, purged later), `not-found`, `invalid`,
-   *   `dry-run`, or `error`.
+   *   `deleted`, `queued` (durably scheduled, purged later), `unsupported`,
+   *   `not-found`, `invalid`, `dry-run`, or `error`.
    */
   async function deleteSession(rawSessionId, options = {}) {
     const sessionId = typeof rawSessionId === 'string' ? rawSessionId.trim() : ''
@@ -284,67 +419,84 @@ export function apply(ctx) {
       return { status: 'invalid', sessionId, reason: 'not a session id' }
     }
     try {
-      const dirs = await findSessionDirs(sessionId)
+      const { dirs, stored: persisted, lookupError, snapshot } = await findSessionDirs(sessionId)
+      const attached = isAttached(sessionId)
       if (options.dryRun) {
-        const persistence = ctx.get('sessionPersistence')
-        let stored
-        if (dirs.length === 0 && persistence) {
-          try {
-            stored = await persistence.stat(sessionId)
-          } catch {
-            stored = undefined
+        if (lookupError && dirs.length === 0) {
+          return {
+            status: 'error',
+            sessionId,
+            reason: errorMessage(lookupError),
           }
         }
         return {
           status: 'dry-run',
           sessionId,
           dirs,
-          attached: isAttached(sessionId),
-          stored: stored !== undefined,
+          attached,
+          stored: persisted || dirs.length > 0,
         }
       }
-      if (dirs.length === 0) {
-        const persistence = ctx.get('sessionPersistence')
-        let stored
-        if (persistence) {
-          try {
-            stored = await persistence.stat(sessionId)
-          } catch {
-            stored = undefined
-          }
+      if (dirs.length === 0 && persisted && isOpaqueStoredSnapshot(snapshot)) {
+        return {
+          status: 'unsupported',
+          sessionId,
+          reason: 'this plugin can only delete JSONL session directories; a non-JSONL persistence backend is active',
         }
-        if (stored === undefined) return { status: 'not-found', sessionId }
-        // Known to persistence but nothing materialized on disk: only the
-        // registry bookkeeping can remain.
-        await cleanupRegistry(sessionId)
-        await dequeue(sessionId)
-        return { status: 'deleted', sessionId, dirs: [] }
       }
-      if (isAttached(sessionId)) {
+      if (lookupError && dirs.length === 0) {
+        return {
+          status: 'error',
+          sessionId,
+          reason: errorMessage(lookupError),
+        }
+      }
+      // A live Agent can precede its first disk write: persistence materializes
+      // Sessions lazily. An attached Agent is also owned for the Host lifetime
+      // by DSH, so this is a durable queue entry, not a completed deletion.
+      if (attached) {
         await enqueue(sessionId)
         scheduleDrain(150)
         return { status: 'queued', sessionId, dirs }
       }
-      try {
-        await purgeFiles(sessionId)
-        await cleanupRegistry(sessionId)
-        await dequeue(sessionId)
-        return { status: 'deleted', sessionId, dirs }
-      } catch (error) {
+      if (dirs.length === 0) {
+        if (!persisted) return { status: 'not-found', sessionId }
+        // Persistence still knows only a pending, unmaterialized JSONL Session.
+        // Nothing can be unlinked yet; keep the request durable instead of
+        // reporting a deletion that has not happened. The next Host start no
+        // longer has this pending entry and can finalize the queue entry.
         await enqueue(sessionId)
-        scheduleDrain(1000)
-        return {
-          status: 'queued',
-          sessionId,
-          dirs,
-          reason: error instanceof Error ? error.message : String(error),
+        scheduleDrain(150)
+        return { status: 'queued', sessionId, dirs: [] }
+      }
+      try {
+        const purged = await purgeFiles(sessionId, dirs)
+        await cleanupRegistry(sessionId)
+        await removeQueueEntry(sessionId)
+        return { status: 'deleted', sessionId, dirs: purged }
+      } catch (error) {
+        try {
+          await enqueue(sessionId)
+          scheduleDrain(1000)
+          return {
+            status: 'queued',
+            sessionId,
+            dirs,
+            reason: errorMessage(error),
+          }
+        } catch (queueError) {
+          return {
+            status: 'error',
+            sessionId,
+            reason: `${errorMessage(error)}; cannot persist the deletion queue: ${errorMessage(queueError)}`,
+          }
         }
       }
     } catch (error) {
       return {
         status: 'error',
         sessionId,
-        reason: error instanceof Error ? error.message : String(error),
+        reason: errorMessage(error),
       }
     }
   }
@@ -362,20 +514,27 @@ export function apply(ctx) {
   })
 
   // ---------------------------------------------------------------------------
-  // Human command: /delete-session [session-id]
+  // Human command: /delete-session <session-id>
   // ---------------------------------------------------------------------------
   ctx.effect(() =>
     ctx.commands.register({
       name: 'delete-session',
-      description: '永久删除一个会话记录；省略 ID 时删除当前会话',
+      description: '永久删除指定 ID 的会话日志及工作区记录',
+      input: { hint: '要永久删除的会话 ID（必填）' },
       handler: async invocation => {
         // `rawInput` is the argument text after the command name.
         const raw = String(invocation.rawInput ?? '').trim()
         const argument = raw.replace(/^\/?delete-session\b/i, '').trim().split(/\s+/)[0] ?? ''
-        const sessionId = argument || invocation.agent?.id || ''
-        const result = await deleteSession(sessionId)
+        if (!argument) {
+          return {
+            kind: 'error',
+            text: '请提供要删除的会话 ID；当前会话请在侧边栏菜单中确认删除。',
+          }
+        }
+        const result = await deleteSession(argument)
         const text = describe(result)
-        return { kind: result.status === 'error' || result.status === 'invalid' ? 'error' : 'success', text }
+        const failed = result.status === 'error' || result.status === 'invalid' || result.status === 'unsupported'
+        return { kind: failed ? 'error' : 'success', text }
       },
     }),
   )
@@ -386,44 +545,45 @@ export function apply(ctx) {
   ctx.effect(() =>
     ctx.tools.register({
       name: 'session_delete',
-    description:
-      'Permanently delete one stored conversation: removes its session log from disk and its pin/archive/Workspace bookkeeping. This cannot be undone, so use it only when the user explicitly asks to delete that exact session. A session currently attached in this process is archived first and its files are removed as soon as its process handle is released (this run may only report "queued").',
-    parameters: {
-      type: 'object',
-      properties: {
-        sessionId: {
-          type: 'string',
-          description: 'Exact session id to delete, e.g. session-1f2e3d4c-....',
-        },
-        dryRun: {
-          type: 'boolean',
-          description: 'Report the directories and attachment state without deleting anything.',
-        },
-      },
-      required: ['sessionId'],
-      additionalProperties: false,
-    },
-    output: {
-      schema: {
+      description:
+        'Permanently delete one stored JSONL conversation: removes its session log directory and its pin/archive/Workspace bookkeeping. Separately stored attachments and derived caches are not removed. This cannot be undone, so use it only when the user explicitly asks to delete that exact session. A Session whose Agent is still attached is archived to stop its work and the deletion is durably queued. DSH normally keeps an attached Agent alive for the Host process lifetime, so queued work may only finish after a DSH restart; inspect the returned status and never describe "queued" as already deleted.',
+      parameters: {
         type: 'object',
         properties: {
-          status: { type: 'string' },
-          sessionId: { type: 'string' },
-          dirs: { type: 'array', items: { type: 'string' } },
-          reason: { type: 'string' },
-          attached: { type: 'boolean' },
+          sessionId: {
+            type: 'string',
+            description: 'Exact session id to delete, e.g. session-1f2e3d4c-....',
+          },
+          dryRun: {
+            type: 'boolean',
+            description: 'Report the directories and Session state without deleting anything.',
+          },
         },
-        required: ['status', 'sessionId'],
+        required: ['sessionId'],
+        additionalProperties: false,
       },
-      render(_args, value) {
-        return [{ type: 'text', text: `session_delete → ${JSON.stringify(value)}` }]
+      output: {
+        schema: {
+          type: 'object',
+          properties: {
+            status: { type: 'string' },
+            sessionId: { type: 'string' },
+            dirs: { type: 'array', items: { type: 'string' } },
+            reason: { type: 'string' },
+            attached: { type: 'boolean' },
+            stored: { type: 'boolean' },
+          },
+          required: ['status', 'sessionId'],
+        },
+        render(_args, value) {
+          return [{ type: 'text', text: `session_delete → ${JSON.stringify(value)}` }]
+        },
       },
-    },
-    isConcurrencySafe: () => false,
-    async execute(args) {
-      const input = args && typeof args === 'object' ? args : {}
-      return deleteSession(input.sessionId, { dryRun: input.dryRun === true })
-    },
+      isConcurrencySafe: () => false,
+      async execute(args) {
+        const input = args && typeof args === 'object' ? args : {}
+        return deleteSession(input.sessionId, { dryRun: input.dryRun === true })
+      },
     }),
   )
 
@@ -433,11 +593,13 @@ export function apply(ctx) {
       case 'deleted':
         return `已删除会话 ${result.sessionId}（清理 ${result.dirs?.length ?? 0} 个目录）`
       case 'queued':
-        return `会话 ${result.sessionId} 正在使用中：已停止并归档，磁盘记录会在其释放后删除`
+        return `会话 ${result.sessionId} 的删除已持久排队：将先停止并归档；若 Agent 未释放，将在下次启动 DSH 后清理会话日志`
       case 'not-found':
         return `没有找到会话 ${result.sessionId}`
       case 'invalid':
         return `无效的会话 ID：${result.sessionId || '(empty)'}`
+      case 'unsupported':
+        return `无法删除会话 ${result.sessionId}：当前持久化后端不是 JSONL 会话目录，本插件不能安全删除该存储`
       default:
         return `删除会话失败：${result.reason ?? 'unknown error'}`
     }

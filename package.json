@@ -1,10 +1,16 @@
 {
   "name": "dsh-plugin-session-deleter",
-  "version": "0.1.0",
+  "version": "0.2.1",
   "private": true,
-  "description": "Permanently delete a stored Session: a sidebar row action, a /delete-session command, and a session_delete agent tool, all backed by one Host operation that removes the JSONL log and the Workspace registry entries.",
+  "description": "Permanently delete a stored Session: a sidebar row action, a /delete-session <id> command, and a session_delete agent tool, all backed by one Host operation that removes the Session log directory and Workspace registry entries. Separately stored attachments and derived caches are kept.",
   "type": "module",
   "main": "index.js",
+  "scripts": {
+    "test": "node --test --test-concurrency=1"
+  },
+  "engines": {
+    "dsh": "^0.3.0-rc.4"
+  },
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
